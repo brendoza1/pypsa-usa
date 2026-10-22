@@ -231,7 +231,7 @@ def plot_capacity_additions_bar(
     # Drop the synthetic "imports" carrier — it represents external power
     # injection (from the imports/exports config), not built capacity, and would
     # otherwise dominate the bar by orders of magnitude.
-    hidden_carriers = {"imports", "Imports"}
+    hidden_carriers = {"imports", "Imports", "unspecified_imports", "Unspecified Imports"}
     optimal_capacity = optimal_capacity.drop(
         index=[c for c in hidden_carriers if c in optimal_capacity.index],
         errors="ignore",
@@ -275,7 +275,7 @@ def plot_global_constraint_shadow_prices(
     **wildcards,
 ) -> None:
     """Plots shadow prices on global constraints."""
-    shadow_prices = n.global_constraints.mu.round(3).reset_index()
+    shadow_prices = n.global_constraints.mu.round(3).rename_axis("GlobalConstraint").reset_index()
 
     # plot data
     fig, ax = plt.subplots(figsize=(10, 10))
@@ -1332,11 +1332,20 @@ def compute_corrected_curtailment(n, groupby=None):
             )
             period_results[period] = grouped.set_axis(idx)
         else:
-            grouping_result = groupby(n, "Generator", nice_names=True)
-            if isinstance(grouping_result, list):
-                grouping = [g.loc[active_gens] if hasattr(g, "loc") else g for g in grouping_result]
-            else:
-                grouping = grouping_result.loc[active_gens]
+            # `groupby` is a list of Generator columns (as accepted by n.statistics);
+            # "name" is the component index and carriers use nice names, matching
+            # the index of n.statistics(groupby=[...]).
+            keys = [groupby] if isinstance(groupby, str) else list(groupby)
+            gens = n.generators.loc[active_gens]
+            nice = n.carriers.nice_name.where(n.carriers.nice_name.astype(bool), n.carriers.index.to_series())
+            grouping = []
+            for key in keys:
+                if key == "name":
+                    grouping.append(pd.Series(active_gens, index=active_gens, name="name"))
+                elif key == "carrier":
+                    grouping.append(gens.carrier.map(nice).fillna(gens.carrier).rename("carrier"))
+                else:
+                    grouping.append(gens[key].rename(key))
             grouped = curt_sum.groupby(grouping).sum()
             # Prepend "Generator" component level to match stats_disagg index structure
             idx = pd.MultiIndex.from_tuples(

@@ -56,6 +56,7 @@ plotting:
     "DC": "#8a1caf"
     "Load": "#2ad55f" 
     "imports": "#9f2ad5"
+    "unspecified_imports": "#c48be3"
     "exports": "#B79B48"
     "res-elec": "#f9d002"
     "res-heat": "#E79CA2"
@@ -326,6 +327,7 @@ plotting:
     demand_response: "Demand Response"
     dac: "Direct Air Capture"
     imports: "Electricity Imports"
+    unspecified_imports: "Unspecified Imports"
     exports: "Electricity Exports"
 
     # sector studies only 

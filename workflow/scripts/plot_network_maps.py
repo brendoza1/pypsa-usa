@@ -260,7 +260,7 @@ def plot_emissions_map(
             link_widths=0,
             ax=ax,
             margin=0.2,
-            color_geomap=None,
+            geomap_color=None,
         )
 
     ax.set_extent(regions.total_bounds[[0, 2, 1, 3]])
@@ -337,10 +337,11 @@ def _plot_capacity_on_ax(
                 link_colors=link_colors,
                 ax=ax,
                 margin=0.2,
-                color_geomap=True,
-                flow=flow,
+                geomap_color=True,
+                line_flow=flow,
+                link_flow=flow,
                 line_cmap=line_cmap,
-                line_norm=line_norm,
+                line_cmap_norm=line_norm,
             )
 
     ax.set_extent(regions.total_bounds[[0, 2, 1, 3]])
@@ -655,7 +656,7 @@ def _plot_choropleth_on_ax(
                 line_colors="black",
                 ax=ax,
                 margin=0.2,
-                color_geomap=None,
+                geomap_color=None,
             )
 
     ax.set_extent(regions.total_bounds[[0, 2, 1, 3]])

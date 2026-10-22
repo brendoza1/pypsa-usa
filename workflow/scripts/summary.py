@@ -177,7 +177,7 @@ def get_fuel_costs(n: pypsa.Network) -> pd.DataFrame:
     fuel_costs = marginal_costs.mul(eff, axis=0)
 
     # add indices for bus and carrier
-    fuel_costs = fuel_costs.reset_index()
+    fuel_costs = fuel_costs.rename_axis("Generator").reset_index()
     fuel_costs["bus"] = fuel_costs.Generator.map(n.generators.bus)
     fuel_costs["carrier"] = fuel_costs.Generator.map(n.generators.carrier)
     fuel_costs = fuel_costs.groupby(["carrier", "bus", "Generator"]).sum().T
