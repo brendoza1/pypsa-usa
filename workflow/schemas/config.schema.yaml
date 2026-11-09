@@ -90,6 +90,9 @@ properties:
       transmission_network: {enum: [reeds, tamu]}
       topological_boundaries: {enum: [county, reeds_zone, state]}
       interface_transmission_limits: {type: boolean}
+      county_groups:
+        description: County -> node CSV (columns bus, node), used with topological_boundaries county.
+        type: [string, 'null']
       include:
         description: >
           Zone subset for footprint-scoped runs. null means "no filter"; see the

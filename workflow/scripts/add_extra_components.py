@@ -6,11 +6,12 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pypsa
-from _helpers import calculate_annuity, configure_logging, load_costs, log_network_schema
+from _helpers import calculate_annuity, configure_logging, load_costs, load_county_groups, log_network_schema
 from add_electricity import add_missing_carriers
 from constants import HOURS_PER_YEAR
 from external_regions import (
     add_external_regions,
+    add_external_zones,
     convert_flowgates_to_state,
     format_flowgates_for_imports_exports,
     load_remote_unit_bundle,
@@ -1212,7 +1213,17 @@ def main(snakemake) -> None:
             flowgates = flowgates.groupby(["r", "rr"], as_index=False).sum()
         elif snakemake.params.topological_boundaries == "county":
             zone_col = "county"
-            flowgates = format_flowgates_for_imports_exports(n, flowgates, zone_col)
+            if snakemake.params.county_groups:
+                # Buses carry their node in `county`: move the flowgates' counties onto the same nodes
+                groups = load_county_groups(snakemake.input.county_groups)
+                flowgates = flowgates.assign(
+                    r=flowgates.r.map(groups).fillna(flowgates.r),
+                    rr=flowgates.rr.map(groups).fillna(flowgates.rr),
+                )
+                flowgates = format_flowgates_for_imports_exports(n, flowgates, zone_col)
+                flowgates = flowgates.groupby(["r", "rr"], as_index=False).sum()
+            else:
+                flowgates = format_flowgates_for_imports_exports(n, flowgates, zone_col)
         elif snakemake.params.topological_boundaries == "reeds_zone":
             zone_col = "reeds_zone"
             flowgates = format_flowgates_for_imports_exports(n, flowgates, zone_col)
@@ -1274,6 +1285,9 @@ def main(snakemake) -> None:
             co2_emissions,
             zone_col,
         )
+
+    if snakemake.params.topological_boundaries == "county" and n.buses.carrier.isin(["imports", "exports"]).any():
+        add_external_zones(n, snakemake.input.county_shapes, snakemake.input.reeds_shapes)
 
     if snakemake.config["scenario"]["sector"] == "E":
         co2_storage = snakemake.config.get("co2", {}).get("storage", False)

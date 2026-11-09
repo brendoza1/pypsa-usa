@@ -1016,8 +1016,10 @@ rule cluster_network:
             "model_topology", "topological_boundaries"
         ),
         topology_aggregation=config_provider("model_topology", "aggregate"),
+        county_groups=config_provider("model_topology", "county_groups", default=None),
         s_max_pu=config_provider("lines", "s_max_pu", default=0.7),
     input:
+        county_groups=config["model_topology"].get("county_groups") or [],
         network=NETWORKS + "{interconnect}/elec_s{simpl}_l_pp.pkl",
         regions_onshore=GEOSPATIAL + "{interconnect}/regions_onshore_s{simpl}.geojson",
         regions_offshore=GEOSPATIAL + "{interconnect}/regions_offshore_s{simpl}.geojson",
@@ -1089,7 +1091,10 @@ rule add_extra_components:
             else []
         ),
         county_shapes=DATA + "counties/cb_2020_us_county_500k.shp",
+        reeds_shapes=GEOSPATIAL + "{interconnect}/reeds_shapes.geojson",
+        county_groups=config["model_topology"].get("county_groups") or [],
     params:
+        county_groups=config_provider("model_topology", "county_groups", default=None),
         retirement=config["electricity"].get("retirement", "technical"),
         demand_response=config["electricity"].get("demand_response", {}),
         imports=config_provider("electricity", "imports", default={}),

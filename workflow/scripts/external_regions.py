@@ -73,6 +73,7 @@ import logging
 import re
 
 import dill
+import geopandas as gpd
 import pandas as pd
 import pypsa
 from add_electricity import add_missing_carriers, attach_remote_units
@@ -271,6 +272,28 @@ def _add_import_export_buses(n: pypsa.Network, regions_2_add: list[str], directi
         carrier=carrier,
         country=regions_2_add,
     )
+
+
+def add_external_zones(n: pypsa.Network, county_shapes: str, reeds_shapes: str) -> None:
+    """Record the ReEDS zone of each external county on its trade buses.
+
+    Interface limits name their outside regions as ReEDS zones. With county
+    boundaries the trade buses are named after counties, so without this no link
+    matches and every limit is skipped. Kept in its own column: `reeds_zone` is
+    matched by other constraints and must stay empty on external buses.
+    """
+    trade = n.buses.index[n.buses.carrier.isin(["imports", "exports"])]
+    counties = gpd.read_file(county_shapes)
+    counties["county"] = "p" + counties.GEOID
+    counties = counties.set_index("county").loc[n.buses.loc[trade, "country"].unique()].to_crs(3857)
+    points = gpd.GeoDataFrame(geometry=counties.representative_point(), crs=3857)
+    zones = gpd.read_file(reeds_shapes)[["name", "geometry"]].to_crs(3857)
+    county_zone = gpd.sjoin(points, zones, predicate="within")["name"]
+    missing = set(counties.index) - set(county_zone.index)
+    if missing:
+        raise ValueError(f"External counties outside every ReEDS zone: {sorted(missing)}")
+    n.buses["external_zone"] = ""
+    n.buses.loc[trade, "external_zone"] = n.buses.loc[trade, "country"].map(county_zone)
 
 
 def _add_import_export_stores(n: pypsa.Network, regions_2_add: list[str], direction: str) -> None:
@@ -755,6 +778,7 @@ def load_remote_unit_bundle(path: str | None) -> dict | None:
 __all__ = [
     "add_elec_imports_exports",
     "add_external_regions",
+    "add_external_zones",
     "calc_import_export_costs",
     "convert_flowgates_to_state",
     "format_flowgates_for_imports_exports",

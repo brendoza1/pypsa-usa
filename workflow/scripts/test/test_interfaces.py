@@ -640,3 +640,37 @@ def test_remote_bundle_is_ignored_in_store_mode(footprint_network):
 def test_unknown_representation_raises(footprint_network):
     with pytest.raises(ValueError, match="representation"):
         add_external_regions(footprint_network, "imports", "banana", FLOWGATES, 30.0, zone_col="reeds_zone")
+
+
+@pytest.mark.parametrize("direction", ["imports", "exports"])
+def test_county_trade_buses_match_through_external_zone(direction):
+    """County-named external buses cross an interface through their ReEDS zone, not their name."""
+    n = pypsa.Network()
+    n.add(
+        "Bus",
+        "inside",
+        carrier="AC",
+        country="inside",
+        reeds_zone="p9",
+        reeds_state="CA",
+        interconnect="western",
+        nerc_reg="",
+    )
+    n.add(
+        "Bus",
+        f"p41033_{direction}",
+        carrier=direction,
+        country="p41033",
+        reeds_zone="",
+        reeds_state="",
+        interconnect="",
+        nerc_reg="",
+    )
+    ends = ("inside", f"p41033_{direction}") if direction == "exports" else (f"p41033_{direction}", "inside")
+    n.add("Link", "trade", bus0=ends[0], bus1=ends[1], carrier=direction, p_nom=100)
+
+    assert _boundary_links(n, ["p9"], ["p6"], direction).empty  # no zone recorded: the limit would be skipped
+
+    n.buses["external_zone"] = ["", "p6"]
+    assert list(_boundary_links(n, ["p9"], ["p6"], direction)) == ["trade"]
+    assert _boundary_links(n, ["p9"], ["p28"], direction).empty

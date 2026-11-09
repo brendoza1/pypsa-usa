@@ -55,8 +55,10 @@ def _boundary_links(
     inside_buses = inside_buses[~inside_buses.carrier.isin(TRADE_CARRIERS)]
 
     external_names = {f"{zone}_{direction}" for zone in outside_regions}
+    in_outside_zone = n.buses.external_zone.isin(outside_regions) if "external_zone" in n.buses else False
     external_buses = n.buses[
-        (n.buses.carrier == direction) & (n.buses.index.isin(external_names) | n.buses.country.isin(outside_regions))
+        (n.buses.carrier == direction)
+        & (n.buses.index.isin(external_names) | n.buses.country.isin(outside_regions) | in_outside_zone)
     ]
 
     if direction == "imports":

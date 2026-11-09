@@ -97,6 +97,7 @@ model_topology:
     # reeds_zone: []                     #   restrict by REeDS zone ids
     # reeds_state: ['CA']                #   restrict by state code(s)
     # reeds_ba: []                       #   restrict by balancing authority
+  county_groups:                         # county -> node CSV (bus, node) for topological_boundaries: county; set clusters to its node count
   aggregate: {}                          # pre-aggregate buses; eligible keys: reeds_zone | trans_reg
     # trans_grp: []                      # (empty mapping = no aggregation; the only
     # reeds_zone: []                     #  consumer is a truthiness check in cluster_network)

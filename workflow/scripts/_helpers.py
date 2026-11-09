@@ -261,6 +261,14 @@ def load_costs(tech_costs: str, costs_config: dict | None = None) -> pd.DataFram
     return combined.pivot(index="pypsa-name", columns="parameter", values="value").fillna(0)
 
 
+def load_county_groups(path) -> pd.Series:
+    """Read a county -> node table (columns ``bus`` and ``node``; ``#`` starts a comment)."""
+    groups = pd.read_csv(path, comment="#", usecols=["bus", "node"]).set_index("bus").node
+    if groups.index.has_duplicates:
+        raise ValueError(f"{path} assigns a county to more than one node.")
+    return groups
+
+
 def is_transport_model(transmission_network):
     match transmission_network:
         case "reeds":

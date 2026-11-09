@@ -17,6 +17,7 @@ from _helpers import (
     configure_logging,
     is_transport_model,
     load_costs,
+    load_county_groups,
     log_network_schema,
     plot_geojson,
     update_p_nom_max,
@@ -413,6 +414,84 @@ def add_itls(buses, itls, itl_cost, planning_horizons, lifetime):
         )
 
 
+def aggregate_county_itls(itls, itl_cost, county_groups, zone_itls, node_zones):
+    """Aggregate county ITLs and their costs to custom county groups.
+
+    The limit of a corridor between two nodes is the sum of the county limits
+    crossing it, and its length and cost are their capacity-weighted means. County
+    interfaces cannot all reach their limit at once, so these sums overstate the
+    zone-level NARIS limits: each corridor crossing a ReEDS zone boundary is scaled
+    down, per direction, so that the boundary total matches the zone-level limit.
+    Corridors inside a zone have no reference and keep the sum.
+    """
+    within = itls[itls.r.isin(county_groups.index) & itls.rr.isin(county_groups.index)].copy()
+    pair_cost = itl_cost.assign(key=[frozenset(p) for p in zip(itl_cost.r, itl_cost.rr)]).drop_duplicates("key")
+    within["key"] = [frozenset(p) for p in zip(within.r, within.rr)]
+    within = within.merge(pair_cost[["key", "length_miles", "USD2004perMW"]], on="key", how="left")
+
+    n0, n1 = within.r.map(county_groups), within.rr.map(county_groups)
+    within = within[n0 != n1].assign(n0=n0, n1=n1).astype({"mw_f0": float, "mw_r0": float})
+    flipped = within.n0 > within.n1
+    if flipped.any():
+        within.loc[flipped, ["n0", "n1", "mw_f0", "mw_r0"]] = within.loc[flipped, ["n1", "n0", "mw_r0", "mw_f0"]].values
+
+    def weighted_mean(group, col):
+        weight = group.mw_f0 + group.mw_r0
+        return (group[col] * weight).sum() / weight.sum() if weight.sum() > 0 else group[col].mean()
+
+    corridors = pd.DataFrame(
+        [
+            {
+                "r": a,
+                "rr": b,
+                "mw_f0": group.mw_f0.sum(),
+                "mw_r0": group.mw_r0.sum(),
+                "length_miles": weighted_mean(group, "length_miles"),
+                "USD2004perMW": weighted_mean(group, "USD2004perMW"),
+            }
+            for (a, b), group in within.groupby(["n0", "n1"])
+        ],
+    )
+    corridors["interface"] = corridors.r + "||" + corridors.rr
+
+    # Directed flows between zones, against the zone-level NARIS limits
+    directed = pd.concat(
+        [
+            corridors.assign(
+                z0=corridors.r.map(node_zones), z1=corridors.rr.map(node_zones), mw=corridors.mw_f0, col="mw_f0"
+            ),
+            corridors.assign(
+                z0=corridors.rr.map(node_zones), z1=corridors.r.map(node_zones), mw=corridors.mw_r0, col="mw_r0"
+            ),
+        ],
+    )
+    directed = directed[directed.z0 != directed.z1]
+    limits = (
+        pd.concat(
+            [
+                zone_itls.rename(columns={"r": "z0", "rr": "z1", "mw_f0": "limit"})[["z0", "z1", "limit"]],
+                zone_itls.rename(columns={"rr": "z0", "r": "z1", "mw_r0": "limit"})[["z0", "z1", "limit"]],
+            ],
+        )
+        .set_index(["z0", "z1"])
+        .limit
+    )
+    for (z0, z1), group in directed.groupby(["z0", "z1"]):
+        if (z0, z1) not in limits.index:
+            logger.warning(f"No zone-level limit for {z0} -> {z1}: keeping the sum of the county limits.")
+            continue
+        total = group.mw.sum()
+        factor = min(1.0, limits[(z0, z1)] / total) if total > 0 else 1.0
+        logger.info(f"Corridors {z0} -> {z1}: county limits sum to {total:.0f} MW, scaled by {factor:.3f}.")
+        for col, rows in group.groupby("col"):
+            corridors.loc[corridors.interface.isin(rows.interface), col] *= factor
+
+    return (
+        corridors[["interface", "r", "rr", "mw_f0", "mw_r0"]],
+        corridors[["r", "rr", "length_miles", "USD2004perMW"]],
+    )
+
+
 def convert_to_transport(
     clustering,
     itl_fn,
@@ -424,6 +503,8 @@ def convert_to_transport(
     planning_horizons,
     lifetime,
     agg_busmap=None,
+    county_groups=None,
+    zone_itl_fn=None,
 ):
     """
     Replaces all Lines according to Links with the transfer capacity specified
@@ -435,6 +516,11 @@ def convert_to_transport(
     itls = pd.read_csv(itl_fn)
     itl_cost = pd.read_csv(itl_cost_fn)
     itls.columns = itls.columns.str.lower()
+    if county_groups is not None:
+        zone_itls = pd.read_csv(zone_itl_fn)
+        zone_itls.columns = zone_itls.columns.str.lower()
+        node_zones = buses.reeds_zone.astype(str)
+        itls, itl_cost = aggregate_county_itls(itls, itl_cost, county_groups, zone_itls, node_zones)
     if topological_boundaries == "state":  # use reeds_state - abbreviations
         itls_filt = itls[
             itls.r.isin(clustering.n.buses["reeds_state"]) & itls.rr.isin(clustering.n.buses["reeds_state"])
@@ -1020,6 +1106,8 @@ if __name__ == "__main__":
 
     costs = load_costs(snakemake.input.tech_costs, params.costs)
 
+    county_groups = load_county_groups(snakemake.input.county_groups) if params.county_groups else None
+
     if (n_clusters == len(n.buses)) and not transport_model:
         # Fast-path if no clustering is necessary
         busmap = n.buses.index.to_series()
@@ -1057,6 +1145,11 @@ if __name__ == "__main__":
                     itl_fn = snakemake.input.itl_reeds_zone
                     itl_cost_fn = snakemake.input.itl_costs_reeds_zone
                 case "county":
+                    if county_groups is not None:
+                        missing = set(n.buses.county) - set(county_groups.index)
+                        assert not missing, f"Counties missing from model_topology.county_groups: {sorted(missing)}"
+                        n.buses["county"] = n.buses.county.map(county_groups)
+                        n.buses["country"] = n.buses.county
                     custom_busmap = n.buses.county.copy()
                     itl_fn = snakemake.input.itl_county
                     itl_cost_fn = snakemake.input.itl_costs_county
@@ -1141,6 +1234,8 @@ if __name__ == "__main__":
                 snakemake.params.planning_horizons,
                 transmission_lifetime,
                 agg_busmap=agg_busmap,
+                county_groups=county_groups,
+                zone_itl_fn=snakemake.input.itl_reeds_zone,
             )
         else:
             # Use standard transmission cost estimates
