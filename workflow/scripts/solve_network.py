@@ -358,6 +358,8 @@ def solve_network(n, config, solving, opts="", **kwargs):
             run_optimize(n, rolling_horizon, skip_iterations, cf_solving, **kwargs)
         case "myopic":
             _stash_original_nominal(n)
+            base_gc = n.global_constraints.index.copy()
+            gc_by_period, status_by_period = [], {}
             for i, planning_horizon in enumerate(n.investment_periods):
                 sns_horizon = n.snapshots[n.snapshots.get_level_values(0) == planning_horizon]
                 kwargs["snapshots"] = sns_horizon
@@ -366,6 +368,26 @@ def solve_network(n, config, solving, opts="", **kwargs):
                     apply_forced_retirements(n, planning_horizon, config)
 
                 run_optimize(n, rolling_horizon, skip_iterations, cf_solving, **kwargs)
+                if str(getattr(n.model, "termination_condition", "")) == "suboptimal":
+                    # Barrier stalled short of optimal (seen in the 2045 California year): re-solve this
+                    # horizon with crossover on, which finishes the barrier solution to a basic optimum.
+                    logger.warning(f"{planning_horizon}: suboptimal barrier solve, re-solving with crossover")
+                    stale = n.global_constraints.index.difference(base_gc)
+                    if len(stale):
+                        n.remove("GlobalConstraint", stale)  # written back by the first attempt
+                    retry = {**kwargs, "solver_options": {**kwargs["solver_options"], "crossover": -1}}
+                    run_optimize(n, rolling_horizon, skip_iterations, cf_solving, **retry)
+                status_by_period[int(planning_horizon)] = (
+                    str(getattr(n.model, "status", "")), str(getattr(n.model, "termination_condition", ""))
+                )
+
+                # Global constraints that the solve wrote back from the model (CO2 cap, ERM, custom targets)
+                # have no bus, so the next horizon's consistency check rejects them. Keep their shadow
+                # prices per horizon and drop them before solving the next one.
+                added = n.global_constraints.index.difference(base_gc)
+                if len(added):
+                    gc_by_period.append(n.global_constraints.loc[added].assign(period=int(planning_horizon)))
+                    n.remove("GlobalConstraint", added)
 
                 logger.info(f"Preparing brownfield from {planning_horizon}")
                 freeze_prior_periods(n, planning_horizon)
@@ -374,6 +396,8 @@ def solve_network(n, config, solving, opts="", **kwargs):
             # across the myopic horizons. Without this, the inter-period freeze
             # leaves p_nom == p_nom_opt and the "new capacity" signal is zero.
             _restore_original_nominal(n)
+            n.global_constraints_by_period = pd.concat(gc_by_period) if gc_by_period else pd.DataFrame()
+            n.status_by_period = status_by_period
         case _:
             raise ValueError(f"Invalid foresight option: '{foresight}'. Must be 'perfect' or 'myopic'.")
 

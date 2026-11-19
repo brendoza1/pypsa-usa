@@ -3,6 +3,7 @@
 import logging
 
 import pandas as pd
+from opts._helpers import get_model_horizon
 import pypsa
 
 logger = logging.getLogger(__name__)
@@ -72,9 +73,13 @@ def add_interchange_constraints(n, config, direction, sector=False):
     links = n.links[n.links.carrier == direction].index.tolist()
 
     periods = get_periods(n)
+    # Under myopic foresight each solve covers one investment period: only constrain the years in this model.
+    model_years = set(int(y) for y in get_model_horizon(n.model))
 
     timesteps = n.snapshots.get_level_values("timestep")
     for year in periods["year"].unique():
+        if int(year) not in model_years:
+            continue
         periods_in_year = periods[periods["year"] == year]
         for period in periods_in_year[balancing_period].unique():
             if balancing_period == "week":
