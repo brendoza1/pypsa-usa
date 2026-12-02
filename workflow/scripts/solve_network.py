@@ -24,6 +24,7 @@ Additionally, some extra constraints specified in :mod:`solve_network` are added
 """
 
 import logging
+import os
 
 import numpy as np
 import pandas as pd
@@ -230,6 +231,30 @@ def extra_functionality(n, snapshots):
         add_fossil_generation_constraint(n, config)
 
 
+
+NEAR_OPTIMAL_GAP_PCT = 1.0  # accept a stalled barrier solve within this primal-dual gap
+CAREFUL_OPTIONS = {"NumericFocus": 3, "BarHomogeneous": 1, "ObjScale": -0.5, "crossover": 0}
+
+
+def _barrier_quality(log_fn):
+    """Primal-dual gap (%) and primal infeasibility of the last barrier iteration in a Gurobi log."""
+    import re
+    out = {"gap_pct": float("nan"), "primal_inf": float("nan")}
+    if not log_fn:
+        return out
+    row = re.compile(r"^\s*\d+\*?\s+([-+.\deE]+)\s+([-+.\deE]+)\s+([-+.\deE]+)\s+([-+.\deE]+)\s+[-+.\deE]+\s+\d+s\s*$")
+    last = None
+    with open(log_fn) as f:
+        for line in f:
+            m = row.match(line)
+            if m:
+                last = m
+    if last:
+        p, d = float(last.group(1)), float(last.group(2))
+        out = {"gap_pct": 100 * abs(p - d) / max(abs(p), 1e-9), "primal_inf": float(last.group(3))}
+    return out
+
+
 def run_optimize(n, rolling_horizon, skip_iterations, cf_solving, **kwargs):
     """Initiate the correct type of pypsa.optimize function."""
     if rolling_horizon:
@@ -279,6 +304,32 @@ def _restore_original_nominal(n: pypsa.Network) -> None:
         col = f"{attr}_initial"
         if col in c.static.columns:
             c.static[attr] = c.static[col]
+
+
+def set_cumulative_volume_limit(n: pypsa.Network, period: int, totals: dict) -> None:
+    """Make the line-volume limit (lv<x>) cumulative over the myopic horizons.
+
+    PyPSA's transmission_volume_expansion_limit only sums *extendable* lines/links. After a horizon is
+    frozen, its links are no longer extendable, so the next horizon would get the full allowance again
+    (v1.25 would allow +25% per horizon). Here the right-hand side becomes the total allowance minus the
+    volume already fixed in service this period, so the whole pathway stays within <x> x today's volume.
+    `totals` holds each limit's original constant (filled on the first call).
+    """
+    glcs = n.global_constraints[n.global_constraints.type == "transmission_volume_expansion_limit"]
+    for name, glc in glcs.iterrows():
+        totals.setdefault(name, float(glc.constant))
+        car = [c.strip() for c in glc.carrier_attribute.split(",")]
+        fixed = 0.0
+        for c, attr in [("Line", "s_nom"), ("Link", "p_nom")]:
+            df = n.components[c].static
+            if df.empty:
+                continue
+            active = (df.build_year <= period) & (df.build_year + df.lifetime > period)
+            sel = df[df.carrier.isin(car) & active & ~df[f"{attr}_extendable"]]
+            fixed += float((sel[attr] * sel.length).sum())
+        n.global_constraints.loc[name, "constant"] = totals[name] - fixed
+        logger.info(f"{name} {period}: allowance {totals[name]:,.0f}, fixed in service {fixed:,.0f}, "
+                    f"left {totals[name] - fixed:,.0f} MW-km")
 
 
 def freeze_prior_periods(n: pypsa.Network, prior_period: int):
@@ -359,27 +410,43 @@ def solve_network(n, config, solving, opts="", **kwargs):
         case "myopic":
             _stash_original_nominal(n)
             base_gc = n.global_constraints.index.copy()
-            gc_by_period, status_by_period = [], {}
+            gc_by_period, status_by_period, quality_by_period = [], {}, {}
+            lv_totals = {}
             for i, planning_horizon in enumerate(n.investment_periods):
                 sns_horizon = n.snapshots[n.snapshots.get_level_values(0) == planning_horizon]
                 kwargs["snapshots"] = sns_horizon
+                set_cumulative_volume_limit(n, int(planning_horizon), lv_totals)
 
                 if "TCT" in opts:
                     apply_forced_retirements(n, planning_horizon, config)
 
-                run_optimize(n, rolling_horizon, skip_iterations, cf_solving, **kwargs)
+                careful = str(int(planning_horizon)) in os.environ.get("CAREFUL_YEARS", "").split(",")
+                first = {**kwargs, "solver_options": {**kwargs["solver_options"], **CAREFUL_OPTIONS}} if careful else kwargs
+                run_optimize(n, rolling_horizon, skip_iterations, cf_solving, **first)
+                quality = {"gap_pct": 0.0, "primal_inf": 0.0, "retried": False}
                 if str(getattr(n.model, "termination_condition", "")) == "suboptimal":
-                    # Barrier stalled short of optimal (seen in the 2045 California year): re-solve this
-                    # horizon with crossover on, which finishes the barrier solution to a basic optimum.
-                    logger.warning(f"{planning_horizon}: suboptimal barrier solve, re-solving with crossover")
-                    stale = n.global_constraints.index.difference(base_gc)
-                    if len(stale):
-                        n.remove("GlobalConstraint", stale)  # written back by the first attempt
-                    retry = {**kwargs, "solver_options": {**kwargs["solver_options"], "crossover": -1}}
-                    run_optimize(n, rolling_horizon, skip_iterations, cf_solving, **retry)
-                status_by_period[int(planning_horizon)] = (
-                    str(getattr(n.model, "status", "")), str(getattr(n.model, "termination_condition", ""))
-                )
+                    # Barrier stalled short of its tolerances (the 2045 California year). Crossover would
+                    # take many hours single-threaded, so keep the barrier answer when its primal-dual gap
+                    # is small; otherwise re-solve this horizon once with numerically careful settings.
+                    quality = {**_barrier_quality(kwargs.get("log_fn")), "retried": False}
+                    if not quality["gap_pct"] <= NEAR_OPTIMAL_GAP_PCT:
+                        logger.warning(f"{planning_horizon}: suboptimal, gap {quality['gap_pct']:.2f}%; "
+                                       "re-solving with NumericFocus")
+                        stale = n.global_constraints.index.difference(base_gc)
+                        if len(stale):
+                            n.remove("GlobalConstraint", stale)  # written back by the first attempt
+                        retry = {**kwargs, "solver_options": {**kwargs["solver_options"], **CAREFUL_OPTIONS}}
+                        run_optimize(n, rolling_horizon, skip_iterations, cf_solving, **retry)
+                        if str(getattr(n.model, "termination_condition", "")) == "suboptimal":
+                            quality = {**_barrier_quality(kwargs.get("log_fn")), "retried": True}
+                        else:
+                            quality = {"gap_pct": 0.0, "primal_inf": 0.0, "retried": True}
+                status = str(getattr(n.model, "status", ""))
+                cond = str(getattr(n.model, "termination_condition", ""))
+                if cond == "suboptimal" and quality["gap_pct"] <= NEAR_OPTIMAL_GAP_PCT:
+                    cond = "near-optimal"
+                status_by_period[int(planning_horizon)] = (status, cond)
+                quality_by_period[int(planning_horizon)] = {**quality, "termination": cond}
 
                 # Global constraints that the solve wrote back from the model (CO2 cap, ERM, custom targets)
                 # have no bus, so the next horizon's consistency check rejects them. Keep their shadow
@@ -396,8 +463,11 @@ def solve_network(n, config, solving, opts="", **kwargs):
             # across the myopic horizons. Without this, the inter-period freeze
             # leaves p_nom == p_nom_opt and the "new capacity" signal is zero.
             _restore_original_nominal(n)
+            for name, total in lv_totals.items():  # saved network keeps the pathway-wide allowance
+                n.global_constraints.loc[name, "constant"] = total
             n.global_constraints_by_period = pd.concat(gc_by_period) if gc_by_period else pd.DataFrame()
             n.status_by_period = status_by_period
+            n.quality_by_period = quality_by_period
         case _:
             raise ValueError(f"Invalid foresight option: '{foresight}'. Must be 'perfect' or 'myopic'.")
 
